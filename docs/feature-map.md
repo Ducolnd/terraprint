@@ -25,8 +25,8 @@ The reference is [maps3d.io](https://maps3d.io/editor/3d), researched on 2026-12
 |---|---|---|
 | Rectangle | Corner and rotation handles; numeric width/height in km | ✅ fixed frame, aspect 1:1 / 3:2 / 2:3 / 16:9, pan and zoom to frame |
 | Rotation | Rotated rectangle, "straighten for printing" on export | ⚪ |
-| Circle, hexagon | Drawn centre to edge | 🟡 easy: mask the grid, mesh builder already handles any mask |
-| Custom polygon | Click to add points | 🟡 |
+| Circle, hexagon | Drawn centre to edge | 🟡 easy now: generate the outline and reuse the custom-outline path |
+| Custom polygon | Click to add points | ✅ "Custom" shape: click points, finish on the first point / double-click / Enter; drag points, drag midpoints to add, right-click to delete; the model is cut to the outline, with straight side walls along it |
 | Admin boundary pick | Country / region / county / city / neighbourhood | ⚪ needs boundary polygons (see data) |
 | GeoJSON upload | Up to 10 MB | ⚪ |
 | Coastline clip | Cut the model to land | ⚪ |
@@ -47,7 +47,7 @@ The reference is [maps3d.io](https://maps3d.io/editor/3d), researched on 2026-12
 
 | Layer | Options in the reference | terraprint |
 |---|---|---|
-| Buildings | Simple extrusions or LOD2 roof shapes; height from LOD2 → OSM → Google 2.5D → estimate; exaggeration 0.1–5, offset, randomness, hide small | ✅ extruded footprints, OSM `render_height`, height boost, flat roof above mean ground; ⚪ LOD2 |
+| Buildings | Simple extrusions or LOD2 roof shapes; height from LOD2 → OSM → Google 2.5D → estimate; exaggeration 0.1–5, offset, randomness, hide small | ✅ extruded footprints with vertical walls and sharp corners on the real outline, OSM `render_height`, height boost, flat roof above mean ground; ⚪ LOD2 |
 | Roads & rail | Painted or extruded and inlaid; per-class widths | ✅ raised strips, class-based widths with a printable minimum; tunnels skipped |
 | Water | Surface or extruded; raised / recessed / cut-through; inlay depth | ✅ recessed (0.6 mm), lakes, rivers, ocean from the same tiles |
 | Land cover | 8 classes (wood, grass, farmland, wetland, sand, ice, rock, urban), each with height and colour | 🟡 data already in the tiles (`landcover`, `landuse`, `park`) |
@@ -130,20 +130,22 @@ What terraprint uses now, plus the options for features not built yet.
 
 ## How the prototype builds a model
 
-1. **Selection.** The map keeps the frame fixed and the user pans and zooms. The frame corners give Web Mercator bounds, so the printed rectangle matches the map exactly. True ground size = Mercator size × cos(latitude).
-2. **Grid.** `widthMm / cellMm` columns; rows follow the aspect ratio. Detail is 0.8, 0.5 or 0.35 mm per cell.
+1. **Selection.** For a rectangle, the map keeps the frame fixed and the user pans and zooms. The frame corners give Web Mercator bounds, so the printed rectangle matches the map exactly. A custom outline uses its bounding box. True ground size = Mercator size × cos(latitude).
+2. **Grid.** `widthMm / cellMm` columns; rows follow the aspect ratio. Detail is 0.8, 0.5 or 0.35 mm per cell. With a custom outline, only cells whose centre lies inside it are kept, and the relief (for Auto exaggeration) is measured inside it only.
 3. **Elevation.** The loader picks the Mapterhorn zoom whose pixels match the cell size (within the tile budget). A missing tile falls back to its nearest ancestor, upsampled. The grid corners are sampled bilinearly.
-4. **Features.** OpenFreeMap tiles at the highest zoom that fits 64 tiles. Building multipolygons are split into single buildings. Polygons and buffered lines are rasterised onto the grid cells.
-5. **Surface.** Terrain `T`; water is recessed, roads are raised, buildings get flat roofs at their height (with the boost) above the mean ground. Each corner takes the highest of its four neighbouring cells.
-6. **Meshes.**
-   - The STL is one closed heightfield block.
-   - The 3MF is a base slab (0 → `T − 1 mm`) plus one solid "carpet" per class (from `T − 1 mm` up to the surface).
-   - Where two cells of a class meet only at a corner, the vertex is duplicated, so no edge is shared by more than two faces.
-   - Unit tests (synthetic data) and a dev-mode browser check (real Zermatt data) confirm that every part has zero bad edges and that the parts' volumes add up to the single body.
+4. **Features.** OpenFreeMap tiles at the highest zoom that fits 64 tiles. Building multipolygons are split into single buildings. Polygons and buffered lines are rasterised onto the grid, so each cell gets one class: land, water, road or building. Where footprints overlap, the taller building wins.
+5. **Straight edges.** Rasterising alone gives stair-stepped edges, one cell per step. So each grid corner where different classes (or different buildings) meet moves onto the nearest point of the real shape, by at most 0.75 cell. The order is the custom outline, then building footprints, road edges (centreline ± half width), then shorelines. Sharp corners of a shape (building corners, outline points) pull the nearest suitable grid corner exactly onto them. A guard undoes any move that would fold a cell, and each cell takes the diagonal that gives the best-shaped triangles. Terrain is sampled again at the moved corners.
+6. **Surface.** Each cell is a column. Its top is the terrain `T` for land, below `T` for water, above `T` for roads, or a flat roof for a building: its height (with the boost) above the mean ground under it, and always clear of the highest ground and roads under it. Where neighbouring tops differ, the mesh gets a vertical wall, so buildings, roads and water have straight, upright sides.
+7. **Meshes.**
+   - The STL is one closed solid. With a custom outline, its side walls follow the outline.
+   - The 3MF is a base slab (0 → `T −` colour depth) plus one solid part per class, from there up to the surface.
+   - At each corner, vertices are split by which of the surrounding columns touch them, so no edge is shared by more than two faces, even where two buildings meet only at a corner.
+   - The flat bottom is a few large triangles (earcut) instead of two per cell.
+   - Unit tests (random synthetic grids and a rotated building) and a dev-mode browser check (real Utrecht and Zermatt data) confirm three things: every part has zero bad edges, the parts' volumes add up to the single body, and building walls lie on the real footprint.
 
 ## Suggested roadmap
 
-1. **Make it nicer to use:** ~~state in the URL, Auto exaggeration, model-height lock~~ (done), circle and hexagon shapes, mesh building in a Web Worker with progress, a land cover / forest layer, GPX tracks.
+1. **Make it nicer to use:** ~~state in the URL, Auto exaggeration, model-height lock, custom outline, straight edges~~ (done), circle and hexagon shapes, mesh building in a Web Worker with progress, a land cover / forest layer, GPX tracks.
 2. **Print features:** split into tiles for the print bed, a frame with a title (manifold-3d WASM for the booleans), Bambu Studio 3MF metadata, attribution file in exports.
 3. **Fidelity:** TIN simplification (Delatin), LOD2 buildings for NL/CH/DE, building heights from Overture, contour lines.
 4. **Product:** accounts, saved projects, pay-per-export.

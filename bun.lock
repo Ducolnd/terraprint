@@ -6,6 +6,7 @@
       "name": "terraprint",
       "dependencies": {
         "@mapbox/vector-tile": "^3.0.0",
+        "earcut": "^3.2.4",
         "fflate": "^0.8.4",
         "maplibre-gl": "^6.21.0",
         "next": "16.5.1",

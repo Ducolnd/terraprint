@@ -1,8 +1,17 @@
-/** Watertight mesh builders on a regular grid.
+/** Watertight mesh builder on a (possibly deformed) regular grid.
  *
- * Corner (i, j) sits at x = j*cx, y = (ny - i)*cy (row 0 = north edge, y up = north).
- * Heights are given per corner: arrays of length (nx+1)*(ny+1).
- * All solids are closed and consistently wound (outward normals, CCW seen from outside). */
+ * Corner (i, j) is row i, column j (row 0 = north edge). Its position is given explicitly, so
+ * corners can be moved onto real feature outlines without changing the topology.
+ *
+ * Every non-empty cell is a column from a bottom surface up to the top of its "level". Where two
+ * neighbouring cells have different tops (or one is empty) a vertical wall closes the gap. Levels
+ * are things like land, water, roads, or one particular building; heights are given per corner.
+ *
+ * All solids are closed, consistently wound (outward normals), and every edge is shared by exactly
+ * two faces: where cells touch only along a corner or edge (e.g. diagonally), the vertices there are
+ * duplicated per connected piece, so no edge is used by four faces. */
+
+import earcut from "earcut";
 
 export interface Mesh {
   positions: Float32Array; // xyz per vertex, millimetres
@@ -14,6 +23,21 @@ export interface Grid {
   ny: number;
   cx: number; // cell width in mm
   cy: number; // cell height in mm
+}
+
+export interface Columns {
+  grid: Grid;
+  /** Corner positions in mm, x and y interleaved, (nx+1)*(ny+1) corners. */
+  xy: Float32Array;
+  /** Per cell: level id, or -1 for empty. */
+  level: Int32Array;
+  /** Top of `level` at corner v. Two levels that meet must keep the same order along their shared edges. */
+  top(level: number, v: number): number;
+  /** Bottom of every column: per corner, or one constant (then the bottom is a single flat face). */
+  bottom: Float32Array | number;
+  /** Per cell: 1 = split along the TL-BR diagonal, 0 = along TR-BL. Shared by all solids of a model so
+   * stacked parts meet exactly. */
+  diag: Uint8Array;
 }
 
 class MeshBuilder {
@@ -31,102 +55,253 @@ class MeshBuilder {
   }
 }
 
-/** Solid block: top = heightfield, vertical walls, flat bottom at z = 0 (fan from the centre). */
-export function heightfieldBox(g: Grid, top: Float32Array): Mesh {
+/** Default diagonals: all TL-BR (what an undeformed grid would use). */
+export const defaultDiag = (g: Grid) => new Uint8Array(g.nx * g.ny).fill(1);
+
+/** Corner positions of an undeformed grid. */
+export function gridXY(g: Grid): Float32Array {
   const { nx, ny, cx, cy } = g;
-  const w = nx + 1;
-  const n = w * (ny + 1);
-  const pos = new Float32Array((n + 2 * (nx + ny) + 1) * 3);
+  const xy = new Float32Array(2 * (nx + 1) * (ny + 1));
   for (let i = 0; i <= ny; i++) {
     for (let j = 0; j <= nx; j++) {
-      const v = i * w + j;
-      pos[v * 3] = j * cx;
-      pos[v * 3 + 1] = (ny - i) * cy;
-      pos[v * 3 + 2] = top[v];
+      const v = i * (nx + 1) + j;
+      xy[2 * v] = j * cx;
+      xy[2 * v + 1] = (ny - i) * cy;
     }
   }
-  const tris: number[] = [];
-  for (let i = 0; i < ny; i++) {
-    for (let j = 0; j < nx; j++) {
-      const TL = i * w + j, TR = TL + 1, BL = TL + w, BR = BL + 1;
-      tris.push(TL, BL, BR, TL, BR, TR);
-    }
-  }
-  // Boundary loop, counter-clockwise seen from above: south W->E, east S->N, north E->W, west N->S.
-  const loop: number[] = [];
-  for (let j = 0; j < nx; j++) loop.push(ny * w + j);
-  for (let i = ny; i > 0; i--) loop.push(i * w + nx);
-  for (let j = nx; j > 0; j--) loop.push(j);
-  for (let i = 0; i < ny; i++) loop.push(i * w);
-  const nb = loop.length;
-  for (let k = 0; k < nb; k++) {
-    const v = loop[k];
-    const o = (n + k) * 3;
-    pos[o] = pos[v * 3];
-    pos[o + 1] = pos[v * 3 + 1];
-    pos[o + 2] = 0;
-  }
-  const centre = n + nb;
-  pos[centre * 3] = (nx * cx) / 2;
-  pos[centre * 3 + 1] = (ny * cy) / 2;
-  pos[centre * 3 + 2] = 0;
-  for (let k = 0; k < nb; k++) {
-    const at = loop[k], bt = loop[(k + 1) % nb];
-    const ab = n + k, bb = n + ((k + 1) % nb);
-    tris.push(bt, at, ab, bt, ab, bb); // wall
-    tris.push(centre, bb, ab); // bottom
-  }
-  return { positions: pos, indices: new Uint32Array(tris) };
+  return xy;
 }
 
-/** Closed "carpet" over the cells where mask = 1: top surface `top`, bottom surface `bot`
- * (both per corner, top > bot), with vertical walls along the mask boundary.
- * Corners where two mask cells touch only diagonally get a duplicated vertex so every
- * edge keeps exactly two faces (no non-manifold edges). */
-export function drapedSolid(g: Grid, mask: Uint8Array, top: Float32Array, bot: Float32Array): Mesh {
-  const { nx, ny, cx, cy } = g;
-  const w = nx + 1;
-  const nCorners = w * (ny + 1);
-  const inMask = (i: number, j: number) => i >= 0 && j >= 0 && i < ny && j < nx && mask[i * nx + j] === 1;
+// Quadrants around a corner, in cyclic order: NW, NE, SE, SW. Octant 2q = above a height, 2q+1 = below.
+const QUAD: [number, number][] = [[-1, -1], [-1, 0], [0, 0], [0, -1]];
 
-  const topId = new Int32Array(nCorners * 2).fill(-1);
-  const botId = new Int32Array(nCorners * 2).fill(-1);
+export function columnSolid(c: Columns): Mesh {
+  const { nx, ny } = c.grid;
+  const w = nx + 1;
+  const { level, xy, diag } = c;
+  const flat = typeof c.bottom === "number";
+  const bottomArr = flat ? null : (c.bottom as Float32Array);
+  const bottomVal = flat ? (c.bottom as number) : 0;
+  const bot = (v: number) => (bottomArr ? bottomArr[v] : bottomVal);
+  const lv = (i: number, j: number) => (i >= 0 && j >= 0 && i < ny && j < nx ? level[i * nx + j] : -1);
   const mb = new MeshBuilder();
 
-  // Which copy of corner (ci, cj) does the cell at quadrant q use? q: 0=SE of corner (corner is the
-  // cell's TL), 1=SW (corner is TR), 2=NE (BL), 3=NW (BR).
-  const copyFor = (ci: number, cj: number, q: number): number => {
-    const nw = inMask(ci - 1, cj - 1), ne = inMask(ci - 1, cj);
-    const sw = inMask(ci, cj - 1), se = inMask(ci, cj);
-    if (nw && se && !ne && !sw) return q === 0 ? 1 : 0; // SE cell takes the copy
-    if (ne && sw && !nw && !se) return q === 1 ? 1 : 0; // SW cell takes the copy
-    return 0;
+  // --- vertices: per corner, one per (distinct height, connected group of solid octants), made on
+  // first use so the mesh holds no unused vertices
+  const heightsAt: (Float64Array | undefined)[] = new Array(w * (ny + 1));
+  /** per (height k, octant): its group (root octant), or -1 if that octant is empty */
+  const groupAt: (Int8Array | undefined)[] = new Array(w * (ny + 1));
+  /** per (height k, group): vertex id once made, else -1 */
+  const idsAt: (Int32Array | undefined)[] = new Array(w * (ny + 1));
+  const parent = new Int8Array(8);
+  const occ = new Uint8Array(8);
+  const find = (a: number): number => {
+    while (parent[a] !== a) a = parent[a] = parent[parent[a]];
+    return a;
   };
-  const vid = (ids: Int32Array, heights: Float32Array, ci: number, cj: number, copy: number) => {
-    const k = (ci * w + cj) * 2 + copy;
-    if (ids[k] < 0) ids[k] = mb.vertex(cj * cx, (ny - ci) * cy, heights[ci * w + cj]);
-    return ids[k];
+  const corner = (ci: number, cj: number): number => {
+    const v = ci * w + cj;
+    if (heightsAt[v]) return v;
+    const b = bot(v);
+    const L = QUAD.map(([di, dj]) => lv(ci + di, cj + dj));
+    const t = L.map((l) => (l >= 0 ? c.top(l, v) : 0));
+    const list: number[] = [];
+    for (let q = 0; q < 4; q++) if (L[q] >= 0) list.push(b, t[q]);
+    list.sort((x, y) => x - y);
+    const hs = Float64Array.from(list.filter((h, k) => k === 0 || h !== list[k - 1]));
+    const groups = new Int8Array(hs.length * 8).fill(-1);
+    for (let k = 0; k < hs.length; k++) {
+      const h = hs[k];
+      for (let q = 0; q < 4; q++) {
+        occ[2 * q] = L[q] >= 0 && b <= h && h < t[q] ? 1 : 0;
+        occ[2 * q + 1] = L[q] >= 0 && b < h && h <= t[q] ? 1 : 0;
+      }
+      for (let a = 0; a < 8; a++) parent[a] = a;
+      for (let q = 0; q < 4; q++) {
+        const r = (q + 1) % 4;
+        if (occ[2 * q] && occ[2 * q + 1]) parent[find(2 * q)] = find(2 * q + 1);
+        if (occ[2 * q] && occ[2 * r]) parent[find(2 * q)] = find(2 * r);
+        if (occ[2 * q + 1] && occ[2 * r + 1]) parent[find(2 * q + 1)] = find(2 * r + 1);
+      }
+      for (let a = 0; a < 8; a++) if (occ[a]) groups[k * 8 + a] = find(a);
+    }
+    heightsAt[v] = hs;
+    groupAt[v] = groups;
+    idsAt[v] = new Int32Array(hs.length * 8).fill(-1);
+    return v;
+  };
+  /** Vertex at corner (ci, cj), height h, touching the solid of quadrant q above or below h. */
+  const vid = (ci: number, cj: number, h: number, q: number, above: boolean): number => {
+    const v = corner(ci, cj);
+    const hs = heightsAt[v]!;
+    let k = 0;
+    while (k < hs.length && hs[k] !== h) k++;
+    const group = k < hs.length ? groupAt[v]![k * 8 + 2 * q + (above ? 0 : 1)] : -1;
+    if (group < 0) throw new Error(`columnSolid: no solid at corner ${ci},${cj} height ${h}`);
+    const ids = idsAt[v]!;
+    if (ids[k * 8 + group] < 0) ids[k * 8 + group] = mb.vertex(xy[2 * v], xy[2 * v + 1], h);
+    return ids[k * 8 + group];
   };
 
+  // --- top (and, for a non-flat bottom, bottom) faces
   for (let i = 0; i < ny; i++) {
     for (let j = 0; j < nx; j++) {
-      if (mask[i * nx + j] !== 1) continue;
-      const cTL = copyFor(i, j, 0), cTR = copyFor(i, j + 1, 1), cBL = copyFor(i + 1, j, 2), cBR = copyFor(i + 1, j + 1, 3);
-      const TL = vid(topId, top, i, j, cTL), TR = vid(topId, top, i, j + 1, cTR);
-      const BL = vid(topId, top, i + 1, j, cBL), BR = vid(topId, top, i + 1, j + 1, cBR);
-      const tl = vid(botId, bot, i, j, cTL), tr = vid(botId, bot, i, j + 1, cTR);
-      const bl = vid(botId, bot, i + 1, j, cBL), br = vid(botId, bot, i + 1, j + 1, cBR);
-      mb.tri(TL, BL, BR); mb.tri(TL, BR, TR); // top, normal up
-      mb.tri(br, bl, tl); mb.tri(tr, br, tl); // bottom, normal down
-      // walls: [V, U, Ub], [V, Ub, Vb] for each open side
-      const wall = (U: number, V: number, Ub: number, Vb: number) => { mb.tri(V, U, Ub); mb.tri(V, Ub, Vb); };
-      if (!inMask(i - 1, j)) wall(TR, TL, tr, tl); // north
-      if (!inMask(i + 1, j)) wall(BL, BR, bl, br); // south
-      if (!inMask(i, j - 1)) wall(TL, BL, tl, bl); // west
-      if (!inMask(i, j + 1)) wall(BR, TR, br, tr); // east
+      const L = level[i * nx + j];
+      if (L < 0) continue;
+      const vTL = i * w + j, vTR = vTL + 1, vBL = vTL + w, vBR = vBL + 1;
+      // the cell is the SE quadrant of its TL corner, SW of TR, NE of BL, NW of BR
+      const TL = vid(i, j, c.top(L, vTL), 2, false), TR = vid(i, j + 1, c.top(L, vTR), 3, false);
+      const BL = vid(i + 1, j, c.top(L, vBL), 1, false), BR = vid(i + 1, j + 1, c.top(L, vBR), 0, false);
+      if (diag[i * nx + j]) { mb.tri(TL, BL, BR); mb.tri(TL, BR, TR); }
+      else { mb.tri(TL, BL, TR); mb.tri(TR, BL, BR); }
+    }
+  }
+
+  // --- walls, one per grid edge whose two sides differ
+  const Ph: number[] = [], Pv: number[] = [], Qh: number[] = [], Qv: number[] = [];
+  const ring = new Map<number, number>(); // flat bottom outline: vertex -> next vertex, inside on the left
+  const end = (ci: number, cj: number, LA: number, LB: number) => {
+    const v = ci * w + cj;
+    if (LA >= 0 && LB >= 0) {
+      const ta = c.top(LA, v), tb = c.top(LB, v);
+      return ta === tb ? { lo: ta, hi: ta, side: 0 } : ta > tb ? { lo: tb, hi: ta, side: 1 } : { lo: ta, hi: tb, side: 2 };
+    }
+    return LA >= 0 ? { lo: bot(v), hi: c.top(LA, v), side: 1 } : { lo: bot(v), hi: c.top(LB, v), side: 2 };
+  };
+  const chain = (ci: number, cj: number, lo: number, hi: number, q: number, hs: number[], vs: number[]) => {
+    hs.length = 0;
+    vs.length = 0;
+    const heights = heightsAt[corner(ci, cj)]!;
+    for (const h of heights) {
+      if (h < lo || h > hi) continue;
+      hs.push(h);
+      vs.push(vid(ci, cj, h, q, h < hi));
+    }
+  };
+  /** Edge from corner p to corner q between cells A and B. qa/qb: quadrant of A/B seen from p and from q.
+   * bRight: B lies to the right when walking from p to q. */
+  const wall = (
+    pi: number, pj: number, qi: number, qj: number,
+    LA: number, LB: number, qpA: number, qpB: number, qqA: number, qqB: number, bRight: boolean,
+  ) => {
+    if ((LA < 0 && LB < 0) || LA === LB) return;
+    const ep = end(pi, pj, LA, LB), eq = end(qi, qj, LA, LB);
+    const side = ep.side || eq.side;
+    if (!side) return; // same height all along
+    if (ep.side && eq.side && ep.side !== eq.side) throw new Error("columnSolid: levels cross along an edge");
+    chain(pi, pj, ep.lo, ep.hi, side === 1 ? qpA : qpB, Ph, Pv);
+    chain(qi, qj, eq.lo, eq.hi, side === 1 ? qqA : qqB, Qh, Qv);
+    // normal points to the empty / lower side
+    const normalRight = bRight ? side === 1 : side === 2;
+    const emit = (a: number, b: number, d: number) => (normalRight ? mb.tri(a, b, d) : mb.tri(a, d, b));
+    let a = 0, b = 0;
+    while (a < Pv.length - 1 || b < Qv.length - 1) {
+      if (b >= Qv.length - 1 || (a < Pv.length - 1 && Ph[a + 1] <= Qh[b + 1])) { emit(Pv[a], Qv[b], Pv[a + 1]); a++; }
+      else { emit(Pv[a], Qv[b], Qv[b + 1]); b++; }
+    }
+    if (flat && (LA < 0 || LB < 0)) {
+      // the wall reaches the flat bottom: remember its bottom edge for the bottom face
+      if (normalRight) ring.set(Pv[0], Qv[0]);
+      else ring.set(Qv[0], Pv[0]);
+    }
+  };
+  for (let ci = 0; ci <= ny; ci++) {
+    for (let cj = 0; cj < nx; cj++) {
+      // horizontal edge: A north, B south; walking east, B is on the right
+      wall(ci, cj, ci, cj + 1, lv(ci - 1, cj), lv(ci, cj), 1, 2, 0, 3, true);
+    }
+  }
+  for (let cj = 0; cj <= nx; cj++) {
+    for (let ci = 0; ci < ny; ci++) {
+      // vertical edge: A west, B east; walking south, A is on the right
+      wall(ci, cj, ci + 1, cj, lv(ci, cj - 1), lv(ci, cj), 3, 2, 0, 1, false);
+    }
+  }
+
+  // --- bottom
+  if (!flat || !flatBottom(mb, ring)) {
+    for (let i = 0; i < ny; i++) {
+      for (let j = 0; j < nx; j++) {
+        if (level[i * nx + j] < 0) continue;
+        const vTL = i * w + j, vTR = vTL + 1, vBL = vTL + w, vBR = vBL + 1;
+        const TL = vid(i, j, bot(vTL), 2, true), TR = vid(i, j + 1, bot(vTR), 3, true);
+        const BL = vid(i + 1, j, bot(vBL), 1, true), BR = vid(i + 1, j + 1, bot(vBR), 0, true);
+        if (diag[i * nx + j]) { mb.tri(TL, BR, BL); mb.tri(TL, TR, BR); }
+        else { mb.tri(TL, TR, BL); mb.tri(TR, BR, BL); }
+      }
     }
   }
   return mb.build();
+}
+
+/** A flat bottom as a few large triangles: trace the outline rings and triangulate them with earcut.
+ * Returns false (adding nothing) if the rings don't close or the triangulation doesn't cover them,
+ * so the caller can fall back to one bottom face per cell. */
+function flatBottom(mb: MeshBuilder, next: Map<number, number>): boolean {
+  const P = mb.pos;
+  const rings: number[][] = [];
+  const seen = new Set<number>();
+  for (const start of next.keys()) {
+    if (seen.has(start)) continue;
+    const r: number[] = [];
+    let v = start;
+    while (!seen.has(v)) {
+      seen.add(v);
+      r.push(v);
+      const n = next.get(v);
+      if (n === undefined) return false;
+      v = n;
+    }
+    if (v !== start) return false;
+    rings.push(r);
+  }
+  const area = (r: number[]) => {
+    let s = 0;
+    for (let k = 0; k < r.length; k++) {
+      const a = r[k], b = r[(k + 1) % r.length];
+      s += P[3 * a] * P[3 * b + 1] - P[3 * b] * P[3 * a + 1];
+    }
+    return s / 2;
+  };
+  const inRing = (x: number, y: number, r: number[]) => {
+    let inside = false;
+    for (let k = 0, m = r.length - 1; k < r.length; m = k++) {
+      const xa = P[3 * r[k]], ya = P[3 * r[k] + 1], xb = P[3 * r[m]], yb = P[3 * r[m] + 1];
+      if (ya > y !== yb > y && x < ((xb - xa) * (y - ya)) / (yb - ya) + xa) inside = !inside;
+    }
+    return inside;
+  };
+  const outers = rings.map((r) => ({ r, a: area(r), holes: [] as number[][] })).filter((o) => o.a > 0);
+  for (const r of rings) {
+    if (area(r) > 0) continue;
+    let best: (typeof outers)[number] | null = null;
+    for (const o of outers) if (inRing(P[3 * r[0]], P[3 * r[0] + 1], o.r) && (!best || o.a < best.a)) best = o;
+    if (!best) return false;
+    best.holes.push(r);
+  }
+  const tris: number[] = [];
+  let want = 0, got = 0;
+  for (const o of outers) {
+    const verts = [o.r, ...o.holes].flat();
+    const coords: number[] = [];
+    for (const v of verts) coords.push(P[3 * v], P[3 * v + 1]);
+    const holeIdx: number[] = [];
+    let n = o.r.length;
+    for (const h of o.holes) { holeIdx.push(n); n += h.length; }
+    want += o.a + o.holes.reduce((s, h) => s + area(h), 0);
+    const t = earcut(coords, holeIdx, 2);
+    for (let k = 0; k < t.length; k += 3) {
+      const a = verts[t[k]], b = verts[t[k + 1]], d = verts[t[k + 2]];
+      const s = ((P[3 * b] - P[3 * a]) * (P[3 * d + 1] - P[3 * a + 1]) - (P[3 * b + 1] - P[3 * a + 1]) * (P[3 * d] - P[3 * a])) / 2;
+      got += Math.abs(s);
+      // facing down = clockwise seen from above
+      if (s > 0) tris.push(a, d, b);
+      else tris.push(a, b, d);
+    }
+  }
+  if (Math.abs(got - want) > 1e-6 * Math.max(want, 1)) return false;
+  for (let k = 0; k < tris.length; k += 3) mb.tri(tris[k], tris[k + 1], tris[k + 2]);
+  return true;
 }
 
 export function triangleCount(m: Mesh): number {

@@ -12,11 +12,13 @@ export const COLOR_KEYS: ColorKey[] = ["terrain", "water", "roads", "buildings"]
 export interface EditorState {
   /** Selection as [west, south, east, north] in degrees. */
   box: [number, number, number, number] | null;
+  /** Custom outline as [lon, lat] points (closed, no repeated end point). */
+  outline: [number, number][] | null;
   shape: number;
   place: string;
   settings: ModelSettings;
   colors: Record<ColorKey, string>;
-  /** A model was generated for exactly this box: reopening the link regenerates it. */
+  /** A model was generated for exactly this box or outline: reopening the link regenerates it. */
   model: boolean;
 }
 
@@ -41,11 +43,15 @@ const BOOLS: Record<string, BoolKey> = {
 };
 
 const round = (v: number, d: number) => String(Number(v.toFixed(d)));
+/** Outline points are written with 5 decimals (about 1 m), which keeps long outlines short. */
+const MAX_OUTLINE_POINTS = 200;
+const validLonLat = (lon: number, lat: number) => Number.isFinite(lon) && Number.isFinite(lat) && Math.abs(lon) <= 180 && Math.abs(lat) <= 85;
 
 export function encodeState(st: EditorState, defaults: { shape: number; colors: Record<ColorKey, string> }): string {
   const q = new URLSearchParams();
   q.set("v", String(URL_VERSION));
   if (st.box) q.set("box", st.box.map((v) => round(v, 6)).join(","));
+  if (st.outline) q.set("poly", st.outline.flatMap(([lon, lat]) => [round(lon, 5), round(lat, 5)]).join(","));
   if (st.shape !== defaults.shape) q.set("shape", String(st.shape));
   if (st.place) q.set("place", st.place);
   for (const [k, { key }] of Object.entries(NUMBERS)) {
@@ -57,7 +63,7 @@ export function encodeState(st: EditorState, defaults: { shape: number; colors: 
   if (COLOR_KEYS.some((c) => st.colors[c].toLowerCase() !== defaults.colors[c].toLowerCase())) {
     q.set("col", COLOR_KEYS.map((c) => st.colors[c].replace("#", "").toLowerCase()).join(","));
   }
-  if (st.model && st.box) q.set("m", "1");
+  if (st.model && (st.box || st.outline)) q.set("m", "1");
   return q.toString().replaceAll("%2C", ",");
 }
 
@@ -85,6 +91,14 @@ export function decodeState(
     if (w < e && s < n && w >= -180 && e <= 180 && s >= -85 && n <= 85) box = [w, s, e, n];
   }
 
+  let outline: EditorState["outline"] = null;
+  const p = q.get("poly")?.split(",").map(Number);
+  if (p && p.length % 2 === 0 && p.length >= 6 && p.length <= 2 * MAX_OUTLINE_POINTS) {
+    const pts: [number, number][] = [];
+    for (let k = 0; k < p.length; k += 2) pts.push([p[k], p[k + 1]]);
+    if (pts.every(([lon, lat]) => validLonLat(lon, lat))) outline = pts;
+  }
+
   const shapeRaw = Number(q.get("shape"));
   const shape = q.has("shape") && Number.isInteger(shapeRaw) && shapeRaw >= 0 && shapeRaw < defaults.shapes ? shapeRaw : defaults.shape;
 
@@ -96,10 +110,11 @@ export function decodeState(
 
   return {
     box,
+    outline,
     shape,
     place: (q.get("place") ?? "").slice(0, 100),
     settings,
     colors,
-    model: q.get("m") === "1" && box !== null,
+    model: q.get("m") === "1" && (box !== null || outline !== null),
   };
 }

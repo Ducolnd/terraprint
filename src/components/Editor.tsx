@@ -1,10 +1,10 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { sampleElevation } from "@/lib/dem";
 import { type FeatureRequest, type Features, fetchFeatures } from "@/lib/features";
 import { download, to3mf, toBinaryStl, toStlZip } from "@/lib/export";
-import { type MercBounds, boundsToLonLatBox, groundSize, mercToLonLat } from "@/lib/geo";
+import { type LonLat, type MercBounds, type MercRing, boundsToLonLatBox, groundSize, mercToLonLat, ringBounds, ringToMerc } from "@/lib/geo";
 import { badEdges, triangleCount, volume } from "@/lib/mesh";
 import { AUTO_RELIEF, buildModel, gridFor, type ModelResult, type ModelSettings, type PartId } from "@/lib/model";
 import { type ColorKey, decodeState, encodeState } from "@/lib/urlState";
@@ -12,10 +12,11 @@ import MapView, { type MapController } from "./MapView";
 import Preview3D from "./Preview3D";
 
 const SHAPES = [
-  { label: "1:1", aspect: 1 },
-  { label: "3:2", aspect: 3 / 2 },
-  { label: "2:3", aspect: 2 / 3 },
-  { label: "16:9", aspect: 16 / 9 },
+  { label: "1:1", aspect: 1, custom: false },
+  { label: "3:2", aspect: 3 / 2, custom: false },
+  { label: "2:3", aspect: 2 / 3, custom: false },
+  { label: "16:9", aspect: 16 / 9, custom: false },
+  { label: "Custom", aspect: 1, custom: true },
 ];
 const DETAIL = [
   { label: "Draft", cellMm: 0.8 },
@@ -40,9 +41,15 @@ const PART_LABEL: Record<PartId, string> = {
 
 type Status = { kind: "idle" } | { kind: "busy"; msg: string } | { kind: "error"; msg: string };
 
+/** What gets modelled: a rectangle, or the bounding box of a drawn outline plus the outline. */
+interface Area {
+  bounds: MercBounds;
+  outline: MercRing | null;
+}
+
 interface Generated {
   result: ModelResult;
-  bounds: MercBounds;
+  area: Area;
   demZoom: number;
   demMinZoom: number;
   demRes: number;
@@ -58,6 +65,10 @@ const sameBounds = (a: MercBounds | null, b: MercBounds | null) => {
   const tol = (a.x1 - a.x0) * 2e-4;
   return Math.abs(a.x0 - b.x0) < tol && Math.abs(a.x1 - b.x1) < tol && Math.abs(a.y0 - b.y0) < tol && Math.abs(a.y1 - b.y1) < tol;
 };
+const sameRing = (a: MercRing | null, b: MercRing | null) =>
+  a === b || (!!a && !!b && a.length === b.length && a.every(([x, y], k) => x === b[k][0] && y === b[k][1]));
+const sameArea = (a: Area | null, b: Area | null) =>
+  !!a && !!b && sameBounds(a.bounds, b.bounds) && sameRing(a.outline, b.outline);
 const URL_DEFAULTS = { shape: 0, shapes: SHAPES.length, colors: DEFAULT_COLORS };
 const DEFAULT_MAX_HEIGHT = 40;
 
@@ -76,8 +87,13 @@ function availability(b: MercBounds | null) {
 export default function Editor() {
   const [selection, setSelection] = useState<MercBounds | null>(null);
   // The editor only renders in the browser (ssr: false), so the link can be read on first render.
-  const [initial] = useState(() => decodeState(window.location.search, URL_DEFAULTS));
+  const [initial] = useState(() => {
+    const st = decodeState(window.location.search, URL_DEFAULTS);
+    // a custom shape can only be rebuilt from its outline
+    return { ...st, model: st.model && (!SHAPES[st.shape].custom || !!st.outline) };
+  });
   const [shape, setShape] = useState(initial.shape);
+  const [outline, setOutline] = useState<LonLat[] | null>(initial.outline);
   const [settings, setSettings] = useState<ModelSettings>(initial.settings);
   const [colors, setColors] = useState(initial.colors);
   const [status, setStatus] = useState<Status>({ kind: "idle" });
@@ -95,11 +111,19 @@ export default function Editor() {
   /** True while a link with m=1 is being regenerated, so the URL keeps saying so. */
   const restoringRef = useRef(initial.model);
 
-  const avail = availability(selection);
+  const custom = SHAPES[shape].custom;
+  const area = useMemo<Area | null>(() => {
+    if (!custom) return selection && { bounds: selection, outline: null };
+    if (!outline) return null;
+    const ring = ringToMerc(outline);
+    return { bounds: ringBounds(ring), outline: ring };
+  }, [custom, outline, selection]);
+  const avail = availability(area?.bounds ?? null);
   const set = <K extends keyof ModelSettings>(k: K, v: ModelSettings[K]) => setSettings((s) => ({ ...s, [k]: v }));
 
   const generate = useCallback(
-    async (b: MercBounds, s: ModelSettings) => {
+    async (area: Area, s: ModelSettings) => {
+      const b = area.bounds;
       abortRef.current?.abort();
       const ac = new AbortController();
       abortRef.current = ac;
@@ -144,9 +168,9 @@ export default function Editor() {
         if (ac.signal.aborted) return;
         setStatus({ kind: "busy", msg: "Building mesh…" });
         await nextFrame();
-        const result = buildModel(b, dem.elevation, features, { ...s, buildings: req.buildings, roads: req.roads, water: req.water });
+        const result = buildModel(b, dem.elevation, features, { ...s, buildings: req.buildings, roads: req.roads, water: req.water }, area.outline);
         if (ac.signal.aborted) return;
-        setGenerated({ result, bounds: b, demZoom: dem.zoom, demMinZoom: dem.minZoomUsed, demRes: dem.resolution, warning });
+        setGenerated({ result, area, demZoom: dem.zoom, demMinZoom: dem.minZoomUsed, demRes: dem.resolution, warning });
         if (process.env.NODE_ENV === "development") {
           // dev-only hook for checking real-data meshes from the browser console
           Object.assign(window, { __terraprint: { result, badEdges, volume, to3mf, toBinaryStl } });
@@ -164,42 +188,43 @@ export default function Editor() {
   );
 
   // Live update: once a model exists, setting changes rebuild it for the same area.
-  const generatedBounds = generated?.bounds ?? null;
+  const generatedArea = generated?.area ?? null;
   const firstRun = useRef(true);
   useEffect(() => {
     if (firstRun.current) { firstRun.current = false; return; }
-    if (!generatedBounds) return;
-    const t = setTimeout(() => generate(generatedBounds, settings), 300);
+    if (!generatedArea) return;
+    const t = setTimeout(() => generate(generatedArea, settings), 300);
     return () => clearTimeout(t);
     // only settings changes should trigger this, not a new model
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [settings]);
 
-  // Reopening a link that had a model: rebuild it once the map has framed the link's box.
-  // Using the frame (not the raw box) keeps model and selection identical, even when a
-  // hand-written box has a different aspect ratio than the chosen shape.
+  // Reopening a link that had a model: rebuild it once the map has framed the link's box (or
+  // straight away for an outline). Using the frame, not the raw box, keeps model and selection
+  // identical even when a hand-written box has a different aspect ratio than the chosen shape.
   const restored = useRef(false);
   useEffect(() => {
-    if (!initial.model || restored.current || !selection) return;
-    const sel = selection;
+    if (!initial.model || restored.current || !area) return;
+    const a = area;
     const t = setTimeout(() => {
       restored.current = true;
-      generate(sel, initial.settings);
+      generate(a, initial.settings);
     }, 0);
     return () => clearTimeout(t);
-  }, [initial, selection, generate]);
+  }, [initial, area, generate]);
 
   // Keep the address bar in sync, so the current state can be shared or bookmarked.
   useEffect(() => {
     const t = setTimeout(() => {
       const qs = encodeState(
         {
-          box: selection ? boundsToLonLatBox(selection) : initial.box,
+          box: custom && outline ? null : selection ? boundsToLonLatBox(selection) : initial.box,
+          outline: custom ? outline : null,
           shape,
           place: placeName,
           settings,
           colors,
-          model: restoringRef.current || (!!generated && sameBounds(generated.bounds, selection)),
+          model: restoringRef.current || (!!generated && sameArea(generated.area, area)),
         },
         URL_DEFAULTS,
       );
@@ -207,7 +232,7 @@ export default function Editor() {
       if (url !== window.location.pathname + window.location.search) window.history.replaceState(null, "", url);
     }, 400);
     return () => clearTimeout(t);
-  }, [selection, shape, placeName, settings, colors, generated, status.kind, initial.box]);
+  }, [selection, custom, outline, area, shape, placeName, settings, colors, generated, status.kind, initial.box]);
 
   const copyLink = async () => {
     await navigator.clipboard.writeText(window.location.href);
@@ -228,13 +253,14 @@ export default function Editor() {
     setResults([]);
     setQuery(r.name.split(",")[0]);
     setTab("map");
+    if (custom) setOutline(null); // a new place needs a new outline
     mapCtl.current?.fitBox(r.bbox);
   };
 
   const fileBase = () => {
     const slug = placeName.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
     if (slug) return `terraprint-${slug}`;
-    const b = generated!.bounds;
+    const b = generated!.area.bounds;
     const [lon, lat] = mercToLonLat((b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2);
     return `terraprint-${lat.toFixed(3)}_${lon.toFixed(3)}`;
   };
@@ -243,7 +269,7 @@ export default function Editor() {
 
   const r = generated?.result;
   const busy = status.kind === "busy";
-  const stale = !!generated && !sameBounds(generated.bounds, selection);
+  const stale = !!generated && !sameArea(generated.area, area);
   const previewColors = { ...colors, base: colors.terrain };
 
   return (
@@ -280,8 +306,35 @@ export default function Editor() {
             )}
           </Section>
 
-          <Section title="Area" hint="Pan and zoom the map to frame your area.">
-            <Segmented options={SHAPES.map((s) => s.label)} value={shape} onChange={setShape} />
+          <Section title="Area" hint={custom ? "Draw your own outline on the map." : "Pan and zoom the map to frame your area."}>
+            <Segmented
+              options={SHAPES.map((s) => s.label)}
+              value={shape}
+              onChange={(i) => {
+                setShape(i);
+                setTab("map");
+              }}
+            />
+            {custom && (
+              <div className="mt-2 rounded-md bg-slate-50 px-3 py-2 text-[11px] leading-4 text-slate-600">
+                {outline ? (
+                  <div className="flex items-start justify-between gap-3">
+                    <p>Drag a point to move it, drag a midpoint to add one, right-click a point to delete it.</p>
+                    <button
+                      onClick={() => setOutline(null)}
+                      className="shrink-0 rounded border border-slate-300 bg-white px-2 py-1 font-medium text-slate-700 hover:border-slate-400"
+                    >
+                      Redraw
+                    </button>
+                  </div>
+                ) : (
+                  <p>
+                    Click on the map to place points. Click the first point, double-click or press Enter to finish.
+                    Backspace removes the last point, Esc starts over.
+                  </p>
+                )}
+              </div>
+            )}
             <div className="mt-2 flex flex-wrap gap-1.5 text-[11px]">
               <Badge ok={avail.buildings}>Buildings ≤ {LIMITS.buildings} km</Badge>
               <Badge ok={avail.roads}>{avail.majorRoadsOnly ? "Major roads only" : "All roads"}</Badge>
@@ -387,11 +440,11 @@ export default function Editor() {
 
         <footer className="space-y-3 border-t border-slate-200 px-5 py-4">
           <button
-            disabled={!selection || busy}
-            onClick={() => selection && generate(selection, settings)}
+            disabled={!area || busy}
+            onClick={() => area && generate(area, settings)}
             className="w-full rounded-lg bg-emerald-600 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-emerald-500 disabled:cursor-not-allowed disabled:bg-slate-300"
           >
-            {busy ? status.msg : generated ? "Regenerate from map selection" : "Generate 3D model"}
+            {busy ? status.msg : !area && custom ? "Draw an area on the map first" : generated ? "Regenerate from map selection" : "Generate 3D model"}
           </button>
           {status.kind === "error" && <p className="text-xs text-red-600">{status.msg}</p>}
           {generated?.warning && <p className="text-xs text-amber-700">{generated.warning}</p>}
@@ -418,9 +471,12 @@ export default function Editor() {
         <div className={tab === "map" ? "absolute inset-0" : "invisible absolute inset-0"}>
           <MapView
             aspect={SHAPES[shape].aspect}
+            mode={custom ? "draw" : "frame"}
+            outline={outline}
+            onOutline={setOutline}
             initialCenter={[7.7491, 46.0207]}
             initialZoom={13.4}
-            initialBox={initial.box}
+            initialBox={initial.outline ? boundsToLonLatBox(ringBounds(ringToMerc(initial.outline))) : initial.box}
             onSelection={setSelection}
             controllerRef={mapCtl}
           />

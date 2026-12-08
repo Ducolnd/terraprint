@@ -3,6 +3,7 @@
 import { useEffect, useRef } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { toCreasedNormals } from "three/addons/utils/BufferGeometryUtils.js";
 import type { ModelResult, PartId } from "@/lib/model";
 
 interface Props {
@@ -85,10 +86,12 @@ export default function Preview3D({ model, colors }: Props) {
       const geo = new THREE.BufferGeometry();
       geo.setAttribute("position", new THREE.BufferAttribute(part.mesh.positions, 3));
       geo.setIndex(new THREE.BufferAttribute(part.mesh.indices, 1));
-      geo.computeVertexNormals();
+      // smooth terrain, but sharp edges where walls meet roofs and the ground
+      const shaded = toCreasedNormals(geo, Math.PI / 4);
+      geo.dispose();
       const mat = new THREE.MeshStandardMaterial({ color: colors[part.id], roughness: 0.85, metalness: 0 });
       materials.set(part.id, mat);
-      group.add(new THREE.Mesh(geo, mat));
+      group.add(new THREE.Mesh(shaded, mat));
     }
     const { widthMm: w, heightMm: h } = model.grid;
     group.position.set(-w / 2, -h / 2, 0);

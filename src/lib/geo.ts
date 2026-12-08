@@ -44,3 +44,21 @@ export function groundSize(b: MercBounds): { width: number; height: number } {
   const k = groundScale(b);
   return { width: (b.x1 - b.x0) * k, height: (b.y1 - b.y0) * k };
 }
+
+/** Closed ring in Mercator metres, without a repeated end point. */
+export type MercRing = [number, number][];
+
+export function ringToMerc(ring: LonLat[]): MercRing {
+  return ring.map(([lon, lat]) => lonLatToMerc(lon, lat));
+}
+
+export function ringBounds(ring: MercRing): MercBounds {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const [x, y] of ring) {
+    if (x < x0) x0 = x;
+    if (x > x1) x1 = x;
+    if (y < y0) y0 = y;
+    if (y > y1) y1 = y;
+  }
+  return { x0, y0, x1, y1 };
+}
