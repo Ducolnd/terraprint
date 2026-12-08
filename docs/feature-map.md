@@ -139,9 +139,9 @@ What terraprint uses now, plus the options for features not built yet.
 7. **Meshes.**
    - The STL is one closed solid. With a custom outline, its side walls follow the outline.
    - The 3MF is a base slab (0 → `T −` colour depth) plus one solid part per class, from there up to the surface.
-   - At each corner, vertices are split by which of the surrounding columns touch them, so no edge is shared by more than two faces, even where two buildings meet only at a corner.
+   - At each corner, vertices are split by which of the surrounding columns touch them, so no edge is shared by more than two faces, even where two buildings meet only at a corner. Those copies are pulled 0.01 mm into their own cells: an STL has no shared vertices, so a slicer merges vertices by position, and copies on the same spot would merge back into a non-manifold edge.
    - The flat bottom is a few large triangles (earcut) instead of two per cell.
-   - Unit tests (random synthetic grids and a rotated building) and a dev-mode browser check (real Utrecht and Zermatt data) confirm three things: every part has zero bad edges, the parts' volumes add up to the single body, and building walls lie on the real footprint.
+   - Unit tests (random synthetic grids and a rotated building) and a dev-mode browser check (real Utrecht and Zermatt data) confirm that every part has zero bad edges, also after an STL round trip (vertices merged by position, as a slicer does), that the parts' volumes add up to the single body, and that building walls lie on the real footprint.
 
 ## Suggested roadmap
 

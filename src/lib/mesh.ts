@@ -8,8 +8,10 @@
  * are things like land, water, roads, or one particular building; heights are given per corner.
  *
  * All solids are closed, consistently wound (outward normals), and every edge is shared by exactly
- * two faces: where cells touch only along a corner or edge (e.g. diagonally), the vertices there are
- * duplicated per connected piece, so no edge is used by four faces. */
+ * two faces. Where cells touch only along a corner (e.g. diagonally), the vertices there are
+ * duplicated per connected piece and each copy is pulled a hair (`pinch`) into its own cell. An STL
+ * has no shared vertices, so a slicer merges vertices by position; without the pinch the copies
+ * would merge again and the edge between them would have four faces. */
 
 import earcut from "earcut";
 
@@ -38,6 +40,9 @@ export interface Columns {
   /** Per cell: 1 = split along the TL-BR diagonal, 0 = along TR-BL. Shared by all solids of a model so
    * stacked parts meet exactly. */
   diag: Uint8Array;
+  /** How far (mm) to pull apart columns that touch only along a corner. Default 0.01; 0 keeps the
+   * copies on the same spot (still manifold by index, but not once merged by position). */
+  pinch?: number;
 }
 
 class MeshBuilder {
@@ -82,7 +87,11 @@ export function columnSolid(c: Columns): Mesh {
   const flat = typeof c.bottom === "number";
   const bottomArr = flat ? null : (c.bottom as Float32Array);
   const bottomVal = flat ? (c.bottom as number) : 0;
-  const bot = (v: number) => (bottomArr ? bottomArr[v] : bottomVal);
+  // heights as stored in the output (float32), so two heights that would round to the same value
+  // become one vertex instead of two on the same spot
+  const bot = (v: number) => Math.fround(bottomArr ? bottomArr[v] : bottomVal);
+  const top = (l: number, v: number) => Math.fround(c.top(l, v));
+  const pinch = c.pinch ?? 0.01;
   const lv = (i: number, j: number) => (i >= 0 && j >= 0 && i < ny && j < nx ? level[i * nx + j] : -1);
   const mb = new MeshBuilder();
 
@@ -104,7 +113,7 @@ export function columnSolid(c: Columns): Mesh {
     if (heightsAt[v]) return v;
     const b = bot(v);
     const L = QUAD.map(([di, dj]) => lv(ci + di, cj + dj));
-    const t = L.map((l) => (l >= 0 ? c.top(l, v) : 0));
+    const t = L.map((l) => (l >= 0 ? top(l, v) : 0));
     const list: number[] = [];
     for (let q = 0; q < 4; q++) if (L[q] >= 0) list.push(b, t[q]);
     list.sort((x, y) => x - y);
@@ -139,7 +148,27 @@ export function columnSolid(c: Columns): Mesh {
     const group = k < hs.length ? groupAt[v]![k * 8 + 2 * q + (above ? 0 : 1)] : -1;
     if (group < 0) throw new Error(`columnSolid: no solid at corner ${ci},${cj} height ${h}`);
     const ids = idsAt[v]!;
-    if (ids[k * 8 + group] < 0) ids[k * 8 + group] = mb.vertex(xy[2 * v], xy[2 * v + 1], h);
+    if (ids[k * 8 + group] < 0) {
+      let x = xy[2 * v], y = xy[2 * v + 1];
+      const gs = groupAt[v]!.subarray(k * 8, k * 8 + 8);
+      if (pinch > 0 && gs.some((r) => r >= 0 && r !== group)) {
+        // another piece touches this spot: move this copy toward the centre of its own cell(s)
+        let dx = 0, dy = 0;
+        for (let qq = 0; qq < 4; qq++) {
+          if (gs[2 * qq] !== group && gs[2 * qq + 1] !== group) continue;
+          const tl = (ci + QUAD[qq][0]) * w + cj + QUAD[qq][1];
+          dx += (xy[2 * tl] + xy[2 * tl + 2] + xy[2 * (tl + w)] + xy[2 * (tl + w) + 2]) / 4 - x;
+          dy += (xy[2 * tl + 1] + xy[2 * tl + 3] + xy[2 * (tl + w) + 1] + xy[2 * (tl + w) + 3]) / 4 - y;
+        }
+        const len = Math.hypot(dx, dy);
+        if (len > 0) {
+          const f = Math.min(pinch, 0.1 * len) / len;
+          x += dx * f;
+          y += dy * f;
+        }
+      }
+      ids[k * 8 + group] = mb.vertex(x, y, h);
+    }
     return ids[k * 8 + group];
   };
 
@@ -150,8 +179,8 @@ export function columnSolid(c: Columns): Mesh {
       if (L < 0) continue;
       const vTL = i * w + j, vTR = vTL + 1, vBL = vTL + w, vBR = vBL + 1;
       // the cell is the SE quadrant of its TL corner, SW of TR, NE of BL, NW of BR
-      const TL = vid(i, j, c.top(L, vTL), 2, false), TR = vid(i, j + 1, c.top(L, vTR), 3, false);
-      const BL = vid(i + 1, j, c.top(L, vBL), 1, false), BR = vid(i + 1, j + 1, c.top(L, vBR), 0, false);
+      const TL = vid(i, j, top(L, vTL), 2, false), TR = vid(i, j + 1, top(L, vTR), 3, false);
+      const BL = vid(i + 1, j, top(L, vBL), 1, false), BR = vid(i + 1, j + 1, top(L, vBR), 0, false);
       if (diag[i * nx + j]) { mb.tri(TL, BL, BR); mb.tri(TL, BR, TR); }
       else { mb.tri(TL, BL, TR); mb.tri(TR, BL, BR); }
     }
@@ -163,10 +192,10 @@ export function columnSolid(c: Columns): Mesh {
   const end = (ci: number, cj: number, LA: number, LB: number) => {
     const v = ci * w + cj;
     if (LA >= 0 && LB >= 0) {
-      const ta = c.top(LA, v), tb = c.top(LB, v);
+      const ta = top(LA, v), tb = top(LB, v);
       return ta === tb ? { lo: ta, hi: ta, side: 0 } : ta > tb ? { lo: tb, hi: ta, side: 1 } : { lo: ta, hi: tb, side: 2 };
     }
-    return LA >= 0 ? { lo: bot(v), hi: c.top(LA, v), side: 1 } : { lo: bot(v), hi: c.top(LB, v), side: 2 };
+    return LA >= 0 ? { lo: bot(v), hi: top(LA, v), side: 1 } : { lo: bot(v), hi: top(LB, v), side: 2 };
   };
   const chain = (ci: number, cj: number, lo: number, hi: number, q: number, hs: number[], vs: number[]) => {
     hs.length = 0;
@@ -326,6 +355,26 @@ export function badEdges(m: Mesh): number {
     if (c !== 1 || dir.get(key(b, a)) !== 1) bad++;
   }
   return bad;
+}
+
+/** Merge vertices with the same position, as a slicer does when it reads an STL (which has no shared
+ * vertices). A mesh only prints cleanly if `badEdges(weld(m))` is 0 too. */
+export function weld(m: Mesh): Mesh {
+  const p = m.positions;
+  const map = new Map<string, number>();
+  const remap = new Uint32Array(p.length / 3);
+  const out: number[] = [];
+  for (let v = 0; v < remap.length; v++) {
+    const key = `${p[3 * v]},${p[3 * v + 1]},${p[3 * v + 2]}`;
+    let id = map.get(key);
+    if (id === undefined) {
+      id = out.length / 3;
+      map.set(key, id);
+      out.push(p[3 * v], p[3 * v + 1], p[3 * v + 2]);
+    }
+    remap[v] = id;
+  }
+  return { positions: new Float32Array(out), indices: m.indices.map((v) => remap[v]) };
 }
 
 /** Signed volume (mm^3); positive when normals point outwards. */

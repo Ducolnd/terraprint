@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { badEdges, columnSolid, defaultDiag, type Grid, gridXY, volume } from "./mesh";
+import { badEdges, columnSolid, defaultDiag, type Grid, gridXY, volume, weld } from "./mesh";
 
 /** Small deterministic PRNG so failures can be reproduced. */
 function rng(seed: number) {
@@ -44,11 +44,17 @@ describe("columnSolid", () => {
       for (let k = 0; k < xy.length; k++) xy[k] += (r() - 0.5) * 0.4;
       const diag = new Uint8Array(g.nx * g.ny).map(() => (r() < 0.5 ? 1 : 0));
       for (const bottom of [0, new Float32Array(w * (g.ny + 1)).map(() => 0.5 + r() * 0.3)]) {
-        const m = columnSolid({ grid: g, xy, level, top, bottom, diag });
         const bot = (v: number) => (typeof bottom === "number" ? bottom : bottom[v]);
-        expect({ seed, bad: badEdges(m) }).toEqual({ seed, bad: 0 });
         const want = expectedVolume(xy, level, diag, top, bot);
-        expect(Math.abs(volume(m) - want) / want).toBeLessThan(1e-5);
+        // without the pinch: exact volume, manifold by index
+        const exact = columnSolid({ grid: g, xy, level, top, bottom, diag, pinch: 0 });
+        expect({ seed, bad: badEdges(exact) }).toEqual({ seed, bad: 0 });
+        expect(Math.abs(volume(exact) - want) / want).toBeLessThan(1e-5);
+        // as exported: still manifold once a slicer merges vertices by position (STL)
+        const m = columnSolid({ grid: g, xy, level, top, bottom, diag });
+        expect({ seed, bad: badEdges(m), welded: badEdges(weld(m)) }).toEqual({ seed, bad: 0, welded: 0 });
+        expect(weld(m).positions.length).toBe(m.positions.length);
+        expect(Math.abs(volume(m) - want) / want).toBeLessThan(1e-2);
       }
     }
   });
@@ -61,6 +67,28 @@ describe("columnSolid", () => {
     // top 2 per cell + walls 2 per border edge + bottom (earcut over the border ring)
     const topAndWalls = 2 * g.nx * g.ny + 2 * 2 * (g.nx + g.ny);
     expect(m.indices.length / 3 - topAndWalls).toBeLessThan(2 * (g.nx + g.ny));
+  });
+
+  test("columns touching only at a corner are pulled apart a hair, so an STL stays manifold", () => {
+    // checkerboard of two buildings and land: every inner corner is a diagonal contact
+    const level = new Int32Array(g.nx * g.ny).map((_, c) => ((Math.floor(c / g.nx) + (c % g.nx)) % 2 ? 0 : 1 + (c % 2)));
+    const top = (l: number) => [2, 6, 7][l];
+    for (const pinch of [0, undefined]) {
+      const m = columnSolid({ grid: g, xy: gridXY(g), level, top, bottom: 0, diag: defaultDiag(g), pinch });
+      expect(badEdges(m)).toBe(0);
+      if (pinch === 0) expect(badEdges(weld(m))).toBeGreaterThan(0);
+      else expect(badEdges(weld(m))).toBe(0);
+    }
+    // the copies move 0.01 mm, never more
+    const m = columnSolid({ grid: g, xy: gridXY(g), level, top, bottom: 0, diag: defaultDiag(g) });
+    const p = m.positions;
+    let moved = 0;
+    for (let k = 0; k < p.length; k += 3) {
+      const dx = p[k] - Math.round(p[k] / g.cx) * g.cx, dy = p[k + 1] - Math.round(p[k + 1] / g.cy) * g.cy;
+      const d = Math.hypot(dx, dy);
+      if (d > 1e-5) { moved++; expect(d).toBeCloseTo(0.01, 4); }
+    }
+    expect(moved).toBeGreaterThan(0);
   });
 
   test("steps between levels are vertical walls", () => {

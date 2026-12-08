@@ -1,10 +1,20 @@
 import { describe, expect, test } from "bun:test";
 import { lonLatToMerc, type MercBounds } from "./geo";
-import { badEdges, volume } from "./mesh";
+import { badEdges, type Mesh, volume, weld } from "./mesh";
 import { buildModel, DEFAULT_SETTINGS, gridFor } from "./model";
 import type { Features } from "./features";
 import { toBinaryStl, to3mf } from "./export";
 import { unzipSync, strFromU8 } from "fflate";
+
+/** Read a binary STL back the way a slicer does: a triangle soup, then vertices merged by position. */
+function stlRoundTrip(m: Mesh): Mesh {
+  const bytes = toBinaryStl([m]);
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const n = dv.getUint32(80, true);
+  const positions = new Float32Array(n * 9);
+  for (let t = 0; t < n; t++) for (let k = 0; k < 9; k++) positions[t * 9 + k] = dv.getFloat32(84 + t * 50 + 12 + k * 4, true);
+  return weld({ positions, indices: Uint32Array.from({ length: n * 3 }, (_, k) => k) });
+}
 
 describe("buildModel", () => {
   // ~1.2 km square around Zermatt
@@ -29,6 +39,9 @@ describe("buildModel", () => {
       { rings: [[ll(0.31, 0.2), ll(0.4, 0.2), ll(0.4, 0.25), ll(0.31, 0.25), ll(0.31, 0.2)]], heightM: 0 },
       { rings: [[ll(0.6, 0.6), ll(0.6005, 0.6), ll(0.6005, 0.6005), ll(0.6, 0.6)]], heightM: 5 }, // sub-cell
       { rings: [rotated], heightM: 12 }, // 30 degrees off the grid
+      // two buildings that touch only at one corner (on a grid corner)
+      { rings: [[ll(0.7, 0.2), ll(0.8, 0.2), ll(0.8, 0.3), ll(0.7, 0.3), ll(0.7, 0.2)]], heightM: 15 },
+      { rings: [[ll(0.8, 0.3), ll(0.9, 0.3), ll(0.9, 0.4), ll(0.8, 0.4), ll(0.8, 0.3)]], heightM: 25 },
     ],
     roads: [{ line: [ll(0, 0.5), ll(1, 0.55)], widthM: 6, kind: "residential" }],
     waterAreas: [{ rings: [[ll(0.6, 0.7), ll(0.9, 0.7), ll(0.9, 0.95), ll(0.6, 0.95), ll(0.6, 0.7)]] }],
@@ -39,16 +52,17 @@ describe("buildModel", () => {
   test("all parts and the combined body are watertight", () => {
     expect(r.parts.map((p) => p.id)).toEqual(["base", "terrain", "water", "roads", "buildings"]);
     for (const p of r.parts) {
-      expect({ id: p.id, bad: badEdges(p.mesh) }).toEqual({ id: p.id, bad: 0 });
+      expect({ id: p.id, bad: badEdges(p.mesh), stl: badEdges(stlRoundTrip(p.mesh)) }).toEqual({ id: p.id, bad: 0, stl: 0 });
       expect(volume(p.mesh)).toBeGreaterThan(0);
     }
     expect(badEdges(r.combined)).toBe(0);
+    expect(badEdges(stlRoundTrip(r.combined))).toBe(0);
   });
 
   test("parts partition the single-colour body", () => {
     const sum = r.parts.reduce((a, p) => a + volume(p.mesh), 0);
     expect(Math.abs(sum - volume(r.combined)) / volume(r.combined)).toBeLessThan(1e-4);
-    expect(r.counts.buildings).toBe(4);
+    expect(r.counts.buildings).toBe(6);
   });
 
   test("model has the requested footprint", () => {
@@ -119,8 +133,11 @@ describe("buildModel", () => {
     const ro = buildModel(bounds, elevation, osm, s, ring_);
 
     test("every part and the combined body stay watertight", () => {
-      for (const p of ro.parts) expect({ id: p.id, bad: badEdges(p.mesh) }).toEqual({ id: p.id, bad: 0 });
+      for (const p of ro.parts) {
+        expect({ id: p.id, bad: badEdges(p.mesh), stl: badEdges(stlRoundTrip(p.mesh)) }).toEqual({ id: p.id, bad: 0, stl: 0 });
+      }
       expect(badEdges(ro.combined)).toBe(0);
+      expect(badEdges(stlRoundTrip(ro.combined))).toBe(0);
     });
 
     test("parts still partition the body, which is cut to the outline", () => {
