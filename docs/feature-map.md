@@ -13,7 +13,7 @@ The reference is [maps3d.io](https://maps3d.io/editor/3d), researched on 2026-12
 | Style presets | Modal after picking the area: terrain only / imagery / topographic / 3D printing; presets row with reset | 🟡 |
 | Live preview | 3D view that updates as settings change | ✅ three.js, rebuilds ~300 ms after a change |
 | Details card | Print size in mm, scale 1:N, terrain resolution, tile parts | ✅ size, scale, elevation zoom/res, feature counts |
-| State in the URL | Every setting is a query parameter (versioned), so links reopen the exact model; project Open/Save | 🟡 |
+| State in the URL | Every setting is a query parameter (versioned), so links reopen the exact model; project Open/Save | ✅ versioned query string (`v=1`, only non-defaults), Copy link button, links with `m=1` rebuild the model on open · ⚪ Open/Save |
 | Undo / redo | | ⚪ |
 | 2D view | Top-down render of the model's own layers, used for 2D exports (PDF/SVG/PNG) | ⚪ |
 | Section view | Draw a line, get a terrain profile with cut buildings | ⚪ |
@@ -38,7 +38,7 @@ The reference is [maps3d.io](https://maps3d.io/editor/3d), researched on 2026-12
 |---|---|---|
 | Elevation dataset picker | High-res LiDAR mix, 15 m global, 30 m global, legacy 30 m | ✅ Mapterhorn with fallback to parent tiles; ⚪ picker |
 | Ground resolution | Tile zoom 6–16 | ✅ automatic from detail setting (z ≤ 17, ≤ 36 tiles) |
-| Vertical exaggeration | 0–15, with Auto | ✅ 0.5–8 · 🟡 Auto (target relief in mm) |
+| Vertical exaggeration | 0–15, with Auto | ✅ 0.5–10 manual; Auto (default) aims for relief of 15% of the longest side, 8–40 mm, at 1–10× |
 | Mesh simplification | TIN with error bound ("vertical resolution"), triangle count, wireframe | ⚪ Delatin-style TIN; we use a regular grid (0.35–0.8 mm cells) |
 | Terrain colour bands | Solid or colour by elevation % | ⚪ fits the parts model (one part per band) |
 | Flatten below sea level | | ✅ |
@@ -72,7 +72,7 @@ The reference is [maps3d.io](https://maps3d.io/editor/3d), researched on 2026-12
 | Print size | Largest side 10–500 mm, or set a scale 1:N | ✅ width 50–300 mm |
 | Real-world scale mode | Metres in UTM / national grids, for CAD use | ⚪ |
 | Base thickness | 0–100 mm | ✅ 1.5–10 mm |
-| Lock model height | Cap total height 4–100 mm | 🟡 |
+| Lock model height | Cap total height 4–100 mm | ✅ "Limit total height" 10–150 mm: lowers the exaggeration so base + relief + tallest feature fits |
 | Split into tiles | Fit a print bed (50–500 mm) or N×M tiles, zipped | 🟡 grid slicing is straightforward |
 | Frame | Square/rounded, width/height, fused or separate tray with clearance | 🟡 |
 | Text | Title, subtitle or coordinates; fonts or uploaded TTF; raised / recessed / cut | ⚪ needs glyph outlines and booleans |
@@ -143,7 +143,7 @@ What terraprint uses now, plus the options for features not built yet.
 
 ## Suggested roadmap
 
-1. **Make it nicer to use:** state in the URL, Auto exaggeration, model-height lock, circle and hexagon shapes, mesh building in a Web Worker with progress, a land cover / forest layer, GPX tracks.
+1. **Make it nicer to use:** ~~state in the URL, Auto exaggeration, model-height lock~~ (done), circle and hexagon shapes, mesh building in a Web Worker with progress, a land cover / forest layer, GPX tracks.
 2. **Print features:** split into tiles for the print bed, a frame with a title (manifold-3d WASM for the booleans), Bambu Studio 3MF metadata, attribution file in exports.
 3. **Fidelity:** TIN simplification (Delatin), LOD2 buildings for NL/CH/DE, building heights from Overture, contour lines.
 4. **Product:** accounts, saved projects, pay-per-export.

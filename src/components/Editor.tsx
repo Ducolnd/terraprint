@@ -4,9 +4,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { sampleElevation } from "@/lib/dem";
 import { type FeatureRequest, type Features, fetchFeatures } from "@/lib/features";
 import { download, to3mf, toBinaryStl, toStlZip } from "@/lib/export";
-import { type MercBounds, groundSize, mercToLonLat } from "@/lib/geo";
+import { type MercBounds, boundsToLonLatBox, groundSize, mercToLonLat } from "@/lib/geo";
 import { badEdges, triangleCount, volume } from "@/lib/mesh";
-import { buildModel, DEFAULT_SETTINGS, gridFor, type ModelResult, type ModelSettings, type PartId } from "@/lib/model";
+import { AUTO_RELIEF, buildModel, gridFor, type ModelResult, type ModelSettings, type PartId } from "@/lib/model";
+import { type ColorKey, decodeState, encodeState } from "@/lib/urlState";
 import MapView, { type MapController } from "./MapView";
 import Preview3D from "./Preview3D";
 
@@ -23,8 +24,7 @@ const DETAIL = [
 ];
 /** Longest side of the selection, in km, up to which each layer is fetched. */
 const LIMITS = { area: 50, buildings: 5, roads: 25, minorRoads: 8, water: 50 };
-const DEFAULT_COLORS: Record<PartId, string> = {
-  base: "#a9b58f",
+const DEFAULT_COLORS: Record<ColorKey, string> = {
   terrain: "#a9b58f",
   water: "#4f8fc0",
   roads: "#404040",
@@ -52,8 +52,14 @@ interface Generated {
 interface SearchResult { name: string; lon: number; lat: number; bbox: [number, number, number, number] }
 
 const nextFrame = () => new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
-const sameBounds = (a: MercBounds | null, b: MercBounds | null) =>
-  !!a && !!b && a.x0 === b.x0 && a.x1 === b.x1 && a.y0 === b.y0 && a.y1 === b.y1;
+/** Equal up to link rounding (6 decimals) and map-fit jitter. */
+const sameBounds = (a: MercBounds | null, b: MercBounds | null) => {
+  if (!a || !b) return false;
+  const tol = (a.x1 - a.x0) * 2e-4;
+  return Math.abs(a.x0 - b.x0) < tol && Math.abs(a.x1 - b.x1) < tol && Math.abs(a.y0 - b.y0) < tol && Math.abs(a.y1 - b.y1) < tol;
+};
+const URL_DEFAULTS = { shape: 0, shapes: SHAPES.length, colors: DEFAULT_COLORS };
+const DEFAULT_MAX_HEIGHT = 40;
 
 function availability(b: MercBounds | null) {
   const longest = b ? Math.max(groundSize(b).width, groundSize(b).height) / 1000 : 0;
@@ -69,13 +75,16 @@ function availability(b: MercBounds | null) {
 
 export default function Editor() {
   const [selection, setSelection] = useState<MercBounds | null>(null);
-  const [shape, setShape] = useState(0);
-  const [settings, setSettings] = useState<ModelSettings>({ ...DEFAULT_SETTINGS, cellMm: 0.5 });
-  const [colors, setColors] = useState(DEFAULT_COLORS);
+  // The editor only renders in the browser (ssr: false), so the link can be read on first render.
+  const [initial] = useState(() => decodeState(window.location.search, URL_DEFAULTS));
+  const [shape, setShape] = useState(initial.shape);
+  const [settings, setSettings] = useState<ModelSettings>(initial.settings);
+  const [colors, setColors] = useState(initial.colors);
   const [status, setStatus] = useState<Status>({ kind: "idle" });
   const [generated, setGenerated] = useState<Generated | null>(null);
   const [tab, setTab] = useState<"map" | "preview">("map");
-  const [placeName, setPlaceName] = useState("Zermatt");
+  const [placeName, setPlaceName] = useState(initial.box ? initial.place : "Zermatt");
+  const [copied, setCopied] = useState(false);
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<SearchResult[]>([]);
 
@@ -83,6 +92,8 @@ export default function Editor() {
   const abortRef = useRef<AbortController | null>(null);
   const demCache = useRef<{ key: string; elevation: Float32Array; zoom: number; minZoomUsed: number; resolution: number } | null>(null);
   const featureCache = useRef<{ key: string; req: FeatureRequest; data: Features } | null>(null);
+  /** True while a link with m=1 is being regenerated, so the URL keeps saying so. */
+  const restoringRef = useRef(initial.model);
 
   const avail = availability(selection);
   const set = <K extends keyof ModelSettings>(k: K, v: ModelSettings[K]) => setSettings((s) => ({ ...s, [k]: v }));
@@ -142,8 +153,10 @@ export default function Editor() {
         }
         setTab("preview");
         setStatus({ kind: "idle" });
+        restoringRef.current = false;
       } catch (err) {
         if (ac.signal.aborted) return;
+        restoringRef.current = false;
         setStatus({ kind: "error", msg: (err as Error).message });
       }
     },
@@ -161,6 +174,46 @@ export default function Editor() {
     // only settings changes should trigger this, not a new model
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [settings]);
+
+  // Reopening a link that had a model: rebuild it once the map has framed the link's box.
+  // Using the frame (not the raw box) keeps model and selection identical, even when a
+  // hand-written box has a different aspect ratio than the chosen shape.
+  const restored = useRef(false);
+  useEffect(() => {
+    if (!initial.model || restored.current || !selection) return;
+    const sel = selection;
+    const t = setTimeout(() => {
+      restored.current = true;
+      generate(sel, initial.settings);
+    }, 0);
+    return () => clearTimeout(t);
+  }, [initial, selection, generate]);
+
+  // Keep the address bar in sync, so the current state can be shared or bookmarked.
+  useEffect(() => {
+    const t = setTimeout(() => {
+      const qs = encodeState(
+        {
+          box: selection ? boundsToLonLatBox(selection) : initial.box,
+          shape,
+          place: placeName,
+          settings,
+          colors,
+          model: restoringRef.current || (!!generated && sameBounds(generated.bounds, selection)),
+        },
+        URL_DEFAULTS,
+      );
+      const url = `${window.location.pathname}?${qs}`;
+      if (url !== window.location.pathname + window.location.search) window.history.replaceState(null, "", url);
+    }, 400);
+    return () => clearTimeout(t);
+  }, [selection, shape, placeName, settings, colors, generated, status.kind, initial.box]);
+
+  const copyLink = async () => {
+    await navigator.clipboard.writeText(window.location.href);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
+  };
 
   const search = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -250,7 +303,53 @@ export default function Editor() {
           </Section>
 
           <Section title="Terrain">
-            <Slider label="Vertical exaggeration" unit="×" min={0.5} max={8} step={0.1} value={settings.exaggeration} onChange={(v) => set("exaggeration", v)} />
+            <div>
+              <div className="mb-1 flex items-center justify-between text-xs">
+                <span className="font-medium text-slate-700">Vertical exaggeration</span>
+                <span className="flex items-center gap-3">
+                  <label className="flex items-center gap-1 text-slate-600">
+                    <input
+                      type="checkbox"
+                      checked={settings.autoExaggeration}
+                      onChange={(e) => {
+                        const auto = e.target.checked;
+                        // switching to manual starts from the value Auto picked, so the model doesn't jump
+                        const last = r ? Math.min(Math.max(Math.round(r.exaggeration * 10) / 10, 0.5), 10) : settings.exaggeration;
+                        setSettings((s) => ({ ...s, autoExaggeration: auto, exaggeration: auto ? s.exaggeration : last }));
+                      }}
+                      className="accent-emerald-600"
+                    />
+                    Auto
+                  </label>
+                  <span className="w-10 text-right tabular-nums text-slate-500">
+                    {settings.autoExaggeration ? (r ? `${r.exaggeration.toFixed(1)}×` : "—") : `${settings.exaggeration}×`}
+                  </span>
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0.5}
+                max={10}
+                step={0.1}
+                disabled={settings.autoExaggeration}
+                value={settings.autoExaggeration && r ? Math.min(Math.max(r.exaggeration, 0.5), 10) : settings.exaggeration}
+                onChange={(e) => set("exaggeration", Number(e.target.value))}
+                className="w-full accent-emerald-600 disabled:opacity-50"
+              />
+              {settings.autoExaggeration && (
+                <p className="text-[11px] text-slate-500">
+                  Aims for {Math.round(AUTO_RELIEF.ratio * 100)}% of the longest side in relief, never below true scale.
+                </p>
+              )}
+            </div>
+            <Toggle
+              label="Limit total height"
+              checked={settings.maxHeightMm > 0}
+              onChange={(v) => set("maxHeightMm", v ? DEFAULT_MAX_HEIGHT : 0)}
+            />
+            {settings.maxHeightMm > 0 && (
+              <Slider label="Max height" unit="mm" min={10} max={150} step={1} value={settings.maxHeightMm} onChange={(v) => set("maxHeightMm", v)} />
+            )}
             <Toggle label="Flatten below sea level" checked={settings.flattenBelowSea} onChange={(v) => set("flattenBelowSea", v)} />
             <ColorRow label="Terrain colour" value={colors.terrain} onChange={(v) => setColors((c) => ({ ...c, terrain: v }))} />
           </Section>
@@ -310,6 +409,10 @@ export default function Editor() {
         <div className="absolute left-4 top-4 z-10 flex rounded-lg bg-white p-1 shadow-md">
           <TabButton active={tab === "map"} onClick={() => setTab("map")}>Map</TabButton>
           <TabButton active={tab === "preview"} disabled={!generated} onClick={() => setTab("preview")}>3D preview</TabButton>
+          <span className="mx-1 w-px bg-slate-200" />
+          <button onClick={copyLink} className="rounded-md px-3 py-1.5 text-sm font-medium text-slate-600 hover:text-slate-900">
+            {copied ? "Copied!" : "Copy link"}
+          </button>
         </div>
 
         <div className={tab === "map" ? "absolute inset-0" : "invisible absolute inset-0"}>
@@ -317,6 +420,7 @@ export default function Editor() {
             aspect={SHAPES[shape].aspect}
             initialCenter={[7.7491, 46.0207]}
             initialZoom={13.4}
+            initialBox={initial.box}
             onSelection={setSelection}
             controllerRef={mapCtl}
           />
@@ -330,6 +434,10 @@ export default function Editor() {
                 {r.grid.widthMm.toFixed(0)} × {r.grid.heightMm.toFixed(0)} × {r.maxZ.toFixed(1)} mm
               </div>
               <div>Scale 1:{Math.round(1000 / r.mmPerM).toLocaleString()} · elevation {Math.round(r.elevationRange[0])}–{Math.round(r.elevationRange[1])} m</div>
+              <div>
+                Exaggeration {r.exaggeration.toFixed(2)}× ({settings.autoExaggeration ? "auto" : "manual"}
+                {r.heightLimited ? `, capped at ${settings.maxHeightMm} mm` : ""})
+              </div>
               <div>
                 {(triangleCount(r.combined) / 1000).toFixed(0)}k triangles · elevation z{generated.demZoom} (~{generated.demRes.toFixed(1)} m/px)
                 {generated.demMinZoom < generated.demZoom && ` · some areas only z${generated.demMinZoom}`}

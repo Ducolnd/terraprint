@@ -20,7 +20,9 @@ export type PartId = "base" | "terrain" | "water" | "roads" | "buildings";
 export interface ModelSettings {
   widthMm: number; // physical east-west size; north-south follows the selection's aspect
   baseMm: number; // thickness under the lowest terrain point
-  exaggeration: number; // vertical exaggeration of the terrain
+  exaggeration: number; // vertical exaggeration of the terrain (used when autoExaggeration is off)
+  autoExaggeration: boolean; // pick the exaggeration from the relief (see chooseExaggeration)
+  maxHeightMm: number; // cap on total model height; 0 = no cap
   cellMm: number; // grid resolution
   flattenBelowSea: boolean;
   buildings: boolean;
@@ -39,7 +41,9 @@ export const DEFAULT_SETTINGS: ModelSettings = {
   widthMm: 150,
   baseMm: 3,
   exaggeration: 1.5,
-  cellMm: 0.4,
+  autoExaggeration: true,
+  maxHeightMm: 0,
+  cellMm: 0.5,
   flattenBelowSea: true,
   buildings: true,
   buildingExaggeration: 1.5,
@@ -78,10 +82,41 @@ export interface ModelResult {
   maxZ: number;
   mmPerM: number;
   elevationRange: [number, number];
+  /** Exaggeration actually applied (after Auto and the height cap). */
+  exaggeration: number;
+  /** True when the height cap lowered the exaggeration. */
+  heightLimited: boolean;
   counts: { buildings: number; roads: number; waterAreas: number; waterLines: number };
 }
 
 const LAND = 0, WATER = 1, ROAD = 2, BUILDING = 3;
+
+/** Auto aims the terrain relief at 15% of the model's longest side (8–40 mm), never flattening
+ * below true scale and never exaggerating more than 10x. */
+export const AUTO_RELIEF = { ratio: 0.15, minMm: 8, maxMm: 40, minEx: 1, maxEx: 10 };
+const clamp = (v: number, lo: number, hi: number) => Math.min(Math.max(v, lo), hi);
+
+/** @param trueReliefMm terrain relief at 1x, in model millimetres
+ *  @param sizeMm longest side of the model
+ *  @param featureMm tallest feature standing on the terrain (building, road) in mm */
+export function chooseExaggeration(
+  trueReliefMm: number,
+  sizeMm: number,
+  featureMm: number,
+  s: Pick<ModelSettings, "exaggeration" | "autoExaggeration" | "maxHeightMm" | "baseMm">,
+): { exaggeration: number; limited: boolean } {
+  const flat = trueReliefMm < 1e-6;
+  let ex = s.exaggeration;
+  if (s.autoExaggeration) {
+    const target = clamp(sizeMm * AUTO_RELIEF.ratio, AUTO_RELIEF.minMm, AUTO_RELIEF.maxMm);
+    ex = flat ? 1 : clamp(target / trueReliefMm, AUTO_RELIEF.minEx, AUTO_RELIEF.maxEx);
+  }
+  if (s.maxHeightMm > 0 && !flat) {
+    const budget = Math.max(s.maxHeightMm - s.baseMm - featureMm, 0.5);
+    if (trueReliefMm * ex > budget) return { exaggeration: budget / trueReliefMm, limited: true };
+  }
+  return { exaggeration: ex, limited: false };
+}
 
 export function buildModel(bounds: MercBounds, elevation: Float32Array, features: Features | null, s: ModelSettings): ModelResult {
   const grid = gridFor(bounds, s);
@@ -108,9 +143,6 @@ export function buildModel(bounds: MercBounds, elevation: Float32Array, features
     if (z < eMin) eMin = z;
     if (z > eMax) eMax = z;
   }
-  const zPerM = mmPerM * s.exaggeration;
-  const T = new Float32Array(nV);
-  for (let v = 0; v < nV; v++) T[v] = s.baseMm + (e[v] - eMin) * zPerM;
 
   // --- classify cells
   const toGrid = ([mx, my]: [number, number]): Pt => [
@@ -136,10 +168,12 @@ export function buildModel(bounds: MercBounds, elevation: Float32Array, features
       counts.roads++;
     }
   }
+  // Buildings: rasterise first, roofs later (they need the terrain, which needs the exaggeration,
+  // which under a height cap depends on the tallest building).
+  const blds: { cells: number[]; hMm: number }[] = [];
   if (features && s.buildings) {
-    const cells: number[] = [];
     for (const b of features.buildings) {
-      cells.length = 0;
+      const cells: number[] = [];
       const rings = b.rings.map((r) => r.map(toGrid));
       fillRings(rings, nx, ny, (c) => { cells.push(c); });
       if (!cells.length) {
@@ -151,20 +185,32 @@ export function buildModel(bounds: MercBounds, elevation: Float32Array, features
         if (i >= 0 && j >= 0 && i < ny && j < nx) cells.push(i * nx + j);
       }
       if (!cells.length) continue;
-      // Flat roof: building height above the average ground, but never below the uphill side.
-      let maxGround = -Infinity, sumGround = 0;
-      for (const c of cells) {
-        const i = (c / nx) | 0, j = c % nx, v = i * w + j;
-        const g4 = (T[v] + T[v + 1] + T[v + w] + T[v + w + 1]) / 4;
-        sumGround += g4;
-        maxGround = Math.max(maxGround, T[v], T[v + 1], T[v + w], T[v + w + 1]);
-      }
       const hMm = Math.max((b.heightM || s.defaultBuildingHeightM) * mmPerM * s.buildingExaggeration, s.minBuildingMm);
-      const top = Math.max(sumGround / cells.length + hMm, maxGround + s.minBuildingMm);
-      for (const c of cells) {
-        if (cls[c] !== BUILDING || roof[c] < top) { cls[c] = BUILDING; roof[c] = top; }
-      }
-      counts.buildings++;
+      blds.push({ cells, hMm });
+    }
+    counts.buildings = blds.length;
+  }
+
+  // --- terrain surface
+  let featureMm = counts.roads > 0 ? s.roadHeightMm : 0;
+  for (const b of blds) featureMm = Math.max(featureMm, b.hMm);
+  const longest = Math.max(grid.widthMm, grid.heightMm);
+  const { exaggeration, limited } = chooseExaggeration((eMax - eMin) * mmPerM, longest, featureMm, s);
+  const zPerM = mmPerM * exaggeration;
+  const T = new Float32Array(nV);
+  for (let v = 0; v < nV; v++) T[v] = s.baseMm + (e[v] - eMin) * zPerM;
+
+  for (const { cells, hMm } of blds) {
+    // Flat roof: building height above the average ground, but never below the uphill side.
+    let maxGround = -Infinity, sumGround = 0;
+    for (const c of cells) {
+      const i = (c / nx) | 0, j = c % nx, v = i * w + j;
+      sumGround += (T[v] + T[v + 1] + T[v + w] + T[v + w + 1]) / 4;
+      maxGround = Math.max(maxGround, T[v], T[v + 1], T[v + w], T[v + w + 1]);
+    }
+    const top = Math.max(sumGround / cells.length + hMm, maxGround + s.minBuildingMm);
+    for (const c of cells) {
+      if (cls[c] !== BUILDING || roof[c] < top) { cls[c] = BUILDING; roof[c] = top; }
     }
   }
 
@@ -217,6 +263,8 @@ export function buildModel(bounds: MercBounds, elevation: Float32Array, features
     maxZ,
     mmPerM,
     elevationRange: [eMin, eMax],
+    exaggeration,
+    heightLimited: limited,
     counts,
   };
 }

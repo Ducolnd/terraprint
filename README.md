@@ -29,8 +29,11 @@ Everything runs in the browser except place search.
 | Preview | `src/components/Preview3D.tsx` (three.js) | — |
 | Export STL / 3MF / ZIP | `src/lib/export.ts` (fflate) | — |
 | Place search | `src/app/api/geocode/route.ts` | Nominatim |
+| Shareable links | `src/lib/urlState.ts` | — |
 
 The model is a heightfield on a regular grid, with 0.35–0.8 mm cells. The single-colour STL is one closed block. The 3MF splits that same block into a base and one solid part each for terrain, water, roads and buildings. The parts fit together exactly, so you can give each one its own filament in the slicer.
+
+The address bar always holds the current area and settings, so a copied link reopens the same view, and rebuilds the same model if one was generated. Vertical exaggeration is automatic by default: it aims for a relief of about 15% of the model's longest side. "Limit total height" lowers it so the whole model fits under a chosen height.
 
 ## Attribution
 

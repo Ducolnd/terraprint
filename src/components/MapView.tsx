@@ -18,6 +18,8 @@ interface Props {
   aspect: number; // width / height of the printed rectangle
   initialCenter: [number, number];
   initialZoom: number;
+  /** [west, south, east, north]: when given, the map opens with this box filling the frame. */
+  initialBox?: [number, number, number, number] | null;
   onSelection(bounds: MercBounds): void;
   controllerRef?: React.RefObject<MapController | null>;
 }
@@ -30,7 +32,7 @@ function frameRect(w: number, h: number, aspect: number) {
 
 const km = (m: number) => (m >= 1000 ? `${(m / 1000).toFixed(m >= 10000 ? 0 : 1)} km` : `${Math.round(m)} m`);
 
-export default function MapView({ aspect, initialCenter, initialZoom, onSelection, controllerRef }: Props) {
+export default function MapView({ aspect, initialCenter, initialZoom, initialBox, onSelection, controllerRef }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<MlMap | null>(null);
   const aspectRef = useRef(aspect);
@@ -43,11 +45,17 @@ export default function MapView({ aspect, initialCenter, initialZoom, onSelectio
   }, [onSelection]);
 
   useEffect(() => {
+    const el = containerRef.current!;
+    const f0 = frameRect(el.clientWidth, el.clientHeight, aspectRef.current);
     const map = new MlMap({
-      container: containerRef.current!,
+      container: el,
       style: STYLE,
       center: initialCenter,
       zoom: initialZoom,
+      ...(initialBox && {
+        bounds: [[initialBox[0], initialBox[1]], [initialBox[2], initialBox[3]]] as [[number, number], [number, number]],
+        fitBoundsOptions: { padding: { left: f0.left, right: f0.left, top: f0.top, bottom: f0.top } },
+      }),
       dragRotate: false,
       pitchWithRotate: false,
       maxPitch: 0,
